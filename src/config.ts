@@ -6,20 +6,18 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import stripJsonComments from "strip-json-comments";
 
 const CONFIG_FILE_NAMES = [
-  "sentry-monitor.json",
-  "sentry-monitor.jsonc",
-  "opencode-sentry-monitor.json",
-  "opencode-sentry-monitor.jsonc",
-  "sentry-observability.json",
-  "sentry-observability.jsonc",
-  "opencode-sentry-observability.json",
-  "opencode-sentry-observability.jsonc",
+  "everr-monitor.json",
+  "everr-monitor.jsonc",
+  "opencode-everr-monitor.json",
+  "opencode-everr-monitor.jsonc",
 ] as const;
 
+export const SERVICE_NAME = "opencode-everr-monitor";
+
 const DEFAULTS = {
-  tracesSampleRate: 1,
-  recordInputs: true,
-  recordOutputs: true,
+  environment: "development",
+  recordInputs: false,
+  recordOutputs: false,
   maxAttributeLength: 12000,
   includeMessageUsageSpans: true,
   includeSessionEvents: true,
@@ -37,11 +35,9 @@ export interface PluginLogger {
 }
 
 export interface PluginConfig {
-  dsn: string;
-  tracesSampleRate?: number;
+  otlpEndpoint: string;
   environment?: string;
-  release?: string;
-  debug?: boolean;
+  serviceVersion?: string;
   diagnostics?: boolean;
   flushTimeoutMs?: number;
   agentName?: string;
@@ -56,11 +52,9 @@ export interface PluginConfig {
 }
 
 export interface ResolvedPluginConfig {
-  dsn: string;
-  tracesSampleRate: number;
-  environment?: string;
-  release?: string;
-  debug?: boolean;
+  otlpEndpoint: string;
+  environment: string;
+  serviceVersion?: string;
   diagnostics: boolean;
   flushTimeoutMs: number;
   agentName?: string;
@@ -189,26 +183,25 @@ function parseConfigContent(
   }
 }
 
-function normalizeConfig(raw: Record<string, unknown>): ResolvedPluginConfig {
-  const dsn = asString(raw.dsn, "dsn");
-
-  let dsnUrl: URL;
+function validateEndpoint(value: string): string {
+  let endpointUrl: URL;
   try {
-    dsnUrl = new URL(dsn);
+    endpointUrl = new URL(value);
   } catch {
-    throw new Error('"dsn" must be a valid URL');
+    throw new Error('"otlpEndpoint" must be a valid URL');
   }
 
-  if (!/^https?:$/.test(dsnUrl.protocol)) {
-    throw new Error('"dsn" must use "https" or "http" protocol');
+  if (!/^https?:$/.test(endpointUrl.protocol)) {
+    throw new Error('"otlpEndpoint" must use "https" or "http" protocol');
   }
 
-  const tracesSampleRate =
-    asOptionalNumber(raw.tracesSampleRate, "tracesSampleRate") ??
-    DEFAULTS.tracesSampleRate;
-  if (tracesSampleRate < 0 || tracesSampleRate > 1) {
-    throw new Error('"tracesSampleRate" must be between 0 and 1');
-  }
+  return value;
+}
+
+function normalizeConfig(raw: Record<string, unknown>): ResolvedPluginConfig {
+  const otlpEndpoint = validateEndpoint(
+    asString(raw.otlpEndpoint ?? raw.endpoint, "otlpEndpoint"),
+  );
 
   const maxAttributeLength =
     asOptionalNumber(raw.maxAttributeLength, "maxAttributeLength") ??
@@ -231,11 +224,10 @@ function normalizeConfig(raw: Record<string, unknown>): ResolvedPluginConfig {
   }
 
   return {
-    dsn,
-    tracesSampleRate,
-    environment: asOptionalString(raw.environment, "environment"),
-    release: asOptionalString(raw.release, "release"),
-    debug: asOptionalBoolean(raw.debug, "debug"),
+    otlpEndpoint,
+    environment:
+      asOptionalString(raw.environment, "environment") ?? DEFAULTS.environment,
+    serviceVersion: asOptionalString(raw.serviceVersion, "serviceVersion"),
     diagnostics:
       asOptionalBoolean(raw.diagnostics, "diagnostics") ?? DEFAULTS.diagnostics,
     flushTimeoutMs,
@@ -288,7 +280,7 @@ function resolveMaybeRelative(filePath: string, cwd: string): string {
 async function getCandidatePaths(input: PluginInput): Promise<string[]> {
   const candidates: string[] = [];
 
-  const explicitPath = process.env.OPENCODE_SENTRY_CONFIG;
+  const explicitPath = process.env.OPENCODE_EVERR_CONFIG;
   if (explicitPath) {
     addUnique(candidates, resolveMaybeRelative(explicitPath, input.directory));
   }
@@ -324,97 +316,101 @@ async function getCandidatePaths(input: PluginInput): Promise<string[]> {
   return candidates;
 }
 
+function parseTagsEnv(name: string): Record<string, string> | undefined {
+  const tagsEnv = process.env[name];
+  if (!tagsEnv) {
+    return undefined;
+  }
+
+  const envTags: Record<string, string> = {};
+  for (const pair of tagsEnv.split(",")) {
+    const colonIdx = pair.indexOf(":");
+    if (colonIdx > 0) {
+      const key = pair.slice(0, colonIdx).trim();
+      const val = pair.slice(colonIdx + 1).trim();
+      if (key.length > 0 && val.length > 0) {
+        envTags[key] = val;
+      }
+    }
+  }
+
+  return envTags;
+}
+
 function addEnvOverrides(
   raw: Record<string, unknown>,
 ): Record<string, unknown> {
   const withEnv = { ...raw };
 
-  const dsn = process.env.OPENCODE_SENTRY_DSN ?? process.env.SENTRY_DSN;
-  if (dsn) {
-    withEnv.dsn = dsn;
+  const otlpEndpoint =
+    process.env.OPENCODE_EVERR_OTLP_ENDPOINT ??
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  if (otlpEndpoint) {
+    withEnv.otlpEndpoint = otlpEndpoint;
   }
 
-  const tracesSampleRate = parseNumberEnv("OPENCODE_SENTRY_TRACES_SAMPLE_RATE");
-  if (tracesSampleRate !== undefined) {
-    withEnv.tracesSampleRate = tracesSampleRate;
-  }
-
-  const recordInputs = parseBooleanEnv("OPENCODE_SENTRY_RECORD_INPUTS");
+  const recordInputs = parseBooleanEnv("OPENCODE_EVERR_RECORD_INPUTS");
   if (recordInputs !== undefined) {
     withEnv.recordInputs = recordInputs;
   }
 
-  const recordOutputs = parseBooleanEnv("OPENCODE_SENTRY_RECORD_OUTPUTS");
+  const recordOutputs = parseBooleanEnv("OPENCODE_EVERR_RECORD_OUTPUTS");
   if (recordOutputs !== undefined) {
     withEnv.recordOutputs = recordOutputs;
   }
 
   const includeSessionEvents = parseBooleanEnv(
-    "OPENCODE_SENTRY_INCLUDE_SESSION_EVENTS",
+    "OPENCODE_EVERR_INCLUDE_SESSION_EVENTS",
   );
   if (includeSessionEvents !== undefined) {
     withEnv.includeSessionEvents = includeSessionEvents;
   }
 
   const includeMessageUsageSpans = parseBooleanEnv(
-    "OPENCODE_SENTRY_INCLUDE_MESSAGE_USAGE_SPANS",
+    "OPENCODE_EVERR_INCLUDE_MESSAGE_USAGE_SPANS",
   );
   if (includeMessageUsageSpans !== undefined) {
     withEnv.includeMessageUsageSpans = includeMessageUsageSpans;
   }
 
   const maxAttributeLength = parseNumberEnv(
-    "OPENCODE_SENTRY_MAX_ATTRIBUTE_LENGTH",
+    "OPENCODE_EVERR_MAX_ATTRIBUTE_LENGTH",
   );
   if (maxAttributeLength !== undefined) {
     withEnv.maxAttributeLength = maxAttributeLength;
   }
 
-  const enableMetrics = parseBooleanEnv("OPENCODE_SENTRY_ENABLE_METRICS");
+  const enableMetrics = parseBooleanEnv("OPENCODE_EVERR_ENABLE_METRICS");
   if (enableMetrics !== undefined) {
     withEnv.enableMetrics = enableMetrics;
   }
 
-  const tagsEnv = process.env.OPENCODE_SENTRY_TAGS;
-  if (tagsEnv) {
-    const envTags: Record<string, string> = {};
-    for (const pair of tagsEnv.split(",")) {
-      const colonIdx = pair.indexOf(":");
-      if (colonIdx > 0) {
-        const key = pair.slice(0, colonIdx).trim();
-        const val = pair.slice(colonIdx + 1).trim();
-        if (key.length > 0 && val.length > 0) {
-          envTags[key] = val;
-        }
-      }
-    }
+  const tags = parseTagsEnv("OPENCODE_EVERR_TAGS");
+  if (tags) {
     withEnv.tags = {
       ...(withEnv.tags as Record<string, string> | undefined),
-      ...envTags,
+      ...tags,
     };
   }
 
-  if (process.env.SENTRY_ENVIRONMENT) {
-    withEnv.environment = process.env.SENTRY_ENVIRONMENT;
+  if (process.env.OPENCODE_EVERR_ENVIRONMENT) {
+    withEnv.environment = process.env.OPENCODE_EVERR_ENVIRONMENT;
   }
 
-  if (process.env.SENTRY_RELEASE) {
-    withEnv.release = process.env.SENTRY_RELEASE;
+  if (process.env.OPENCODE_EVERR_SERVICE_VERSION) {
+    withEnv.serviceVersion = process.env.OPENCODE_EVERR_SERVICE_VERSION;
+  } else if (process.env.SERVICE_VERSION) {
+    withEnv.serviceVersion = process.env.SERVICE_VERSION;
   }
 
-  const diagnostics = parseBooleanEnv("OPENCODE_SENTRY_DIAGNOSTICS");
+  const diagnostics = parseBooleanEnv("OPENCODE_EVERR_DIAGNOSTICS");
   if (diagnostics !== undefined) {
     withEnv.diagnostics = diagnostics;
   }
 
-  const flushTimeoutMs = parseNumberEnv("OPENCODE_SENTRY_FLUSH_TIMEOUT_MS");
+  const flushTimeoutMs = parseNumberEnv("OPENCODE_EVERR_FLUSH_TIMEOUT_MS");
   if (flushTimeoutMs !== undefined) {
     withEnv.flushTimeoutMs = flushTimeoutMs;
-  }
-
-  const debug = parseBooleanEnv("OPENCODE_SENTRY_DEBUG");
-  if (debug !== undefined) {
-    withEnv.debug = debug;
   }
 
   return withEnv;
@@ -442,12 +438,17 @@ export async function loadPluginConfig(
 
   raw = addEnvOverrides(raw);
 
-  if (typeof raw.dsn !== "string" || raw.dsn.trim().length === 0) {
+  const otlpEndpoint = raw.otlpEndpoint ?? raw.endpoint;
+  if (typeof otlpEndpoint !== "string" || otlpEndpoint.trim().length === 0) {
     logger.info(
-      "Sentry plugin config not found. Plugin will remain disabled.",
+      "Everr local plugin config not found. Plugin will remain disabled.",
       {
         lookedIn: candidates,
         expectedFiles: CONFIG_FILE_NAMES,
+        expectedEnv: [
+          "OPENCODE_EVERR_OTLP_ENDPOINT",
+          "OTEL_EXPORTER_OTLP_ENDPOINT",
+        ],
       },
     );
     return null;

@@ -1,25 +1,30 @@
 import type { Plugin, PluginInput } from "@opencode-ai/plugin";
-import * as Sentry from "@sentry/node";
+import { SpanStatusCode, type Span } from "@opentelemetry/api";
 import { basename } from "node:path";
 import {
   loadPluginConfig,
+  SERVICE_NAME,
   type PluginLogger,
   type ResolvedPluginConfig,
-} from "./config";
-import { serializeAttribute } from "./serialize";
+} from "./config.js";
+import { serializeAttribute } from "./serialize.js";
+import {
+  getOrCreateTelemetry,
+  type LocalTelemetry,
+} from "./telemetry.js";
 
-type SentrySpan = ReturnType<typeof Sentry.startInactiveSpan>;
+type TelemetrySpan = Span;
 
 interface SessionState {
   sessionID: string;
   providerID: string;
   modelID: string;
-  sessionSpan?: SentrySpan;
+  sessionSpan?: TelemetrySpan;
   completedAssistantMessages: Set<string>;
 }
 
 const sessions = new Map<string, SessionState>();
-const toolSpans = new Map<string, SentrySpan>();
+const toolSpans = new Map<string, TelemetrySpan>();
 const sessionToolSpanKeys = new Map<string, Set<string>>();
 const messageTextParts = new Map<string, Map<string, string>>();
 const sessionMessages = new Map<string, Set<string>>();
@@ -31,11 +36,8 @@ const MAX_CACHED_MESSAGE_PARTS = 128;
 const MAX_COMPLETED_ASSISTANT_MESSAGES = 2048;
 const IDLE_FLUSH_COOLDOWN_MS = 1200;
 
-let sentryInitialized = false;
-let initializedDsn: string | null = null;
-
 function createLogger(_input: PluginInput): PluginLogger {
-  const service = "opencode-sentry-monitor";
+  const service = SERVICE_NAME;
 
   const appLogger =
     _input.client &&
@@ -133,7 +135,7 @@ function closeSessionToolSpans(sessionID: string): number {
       continue;
     }
 
-    setSpanStatus(span, true);
+    setSpanStatus(span, true, "session ended before tool execution completed");
     span.end();
     toolSpans.delete(key);
     closed += 1;
@@ -288,7 +290,8 @@ function cleanupSessionMessageState(sessionID: string): void {
   sessionMessages.delete(sessionID);
 }
 
-async function flushSentry(
+async function flushTelemetry(
+  telemetry: LocalTelemetry,
   config: ResolvedPluginConfig,
   logger: PluginLogger,
   reason: string,
@@ -324,19 +327,18 @@ async function flushSentry(
   const flushPromise = (async (): Promise<void> => {
     const started = Date.now();
     try {
-      const flushed = await Sentry.flush(config.flushTimeoutMs);
+      await telemetry.flush();
       if (reason === "session.idle") {
         lastSessionFlushAt.set(sessionID, Date.now());
       }
-      logDiagnostics(logger, config, "Sentry flush completed", {
+      logDiagnostics(logger, config, "Everr local telemetry flush completed", {
         reason,
         sessionID,
-        flushed,
         flushTimeoutMs: config.flushTimeoutMs,
         durationMs: Date.now() - started,
       });
     } catch (error) {
-      logger.warn("Sentry flush failed", {
+      logger.warn("Everr local telemetry flush failed", {
         reason,
         sessionID,
         flushTimeoutMs: config.flushTimeoutMs,
@@ -470,8 +472,19 @@ function untrackToolSpanKey(sessionID: string, key: string): void {
   }
 }
 
-function setSpanStatus(span: SentrySpan, isError: boolean): void {
-  span.setStatus({ code: isError ? 2 : 1 });
+function setSpanStatus(
+  span: TelemetrySpan,
+  isError: boolean,
+  message?: string,
+): void {
+  span.setStatus(
+    isError
+      ? {
+          code: SpanStatusCode.ERROR,
+          message: message ?? "operation failed",
+        }
+      : { code: SpanStatusCode.OK },
+  );
 }
 
 function ensureSessionSpan(
@@ -479,17 +492,15 @@ function ensureSessionSpan(
   config: ResolvedPluginConfig,
   projectName: string,
   agentName: string,
-): SentrySpan {
+  telemetry: LocalTelemetry,
+): TelemetrySpan {
   const state = getSessionState(sessionID);
 
   if (state.sessionSpan) {
     return state.sessionSpan;
   }
 
-  const sessionSpan = Sentry.startInactiveSpan({
-    op: "gen_ai.invoke_agent",
-    name: `invoke_agent ${agentName}`,
-    forceTransaction: true,
+  const sessionSpan = telemetry.startSpan("opencode.session", {
     attributes: {
       "gen_ai.operation.name": "invoke_agent",
       "gen_ai.agent.name": agentName,
@@ -631,7 +642,7 @@ function isAssistantMessageInfo(value: unknown): value is {
 }
 
 function attachTokenUsage(
-  span: SentrySpan,
+  span: TelemetrySpan,
   tokens: {
     input: number;
     output: number;
@@ -668,49 +679,25 @@ function attachTokenUsage(
   }
 }
 
-function initSentry(config: ResolvedPluginConfig, logger: PluginLogger): void {
-  if (!sentryInitialized) {
-    Sentry.init({
-      dsn: config.dsn,
-      tracesSampleRate: config.tracesSampleRate,
-      environment: config.environment,
-      release: config.release,
-      debug: config.debug,
-      sendDefaultPii: false,
-    });
-
-    sentryInitialized = true;
-    initializedDsn = config.dsn;
-    return;
-  }
-
-  if (initializedDsn && initializedDsn !== config.dsn) {
-    logger.warn(
-      "Sentry is already initialized with a different DSN. Keeping the original client.",
-      {
-        initializedDsn,
-        requestedDsn: config.dsn,
-      },
-    );
-  }
-}
-
 function captureSessionError(
+  telemetry: LocalTelemetry,
   sessionID: string | undefined,
   payload: unknown,
   maxAttributeLength: number,
   customTags: Record<string, string>,
+  span?: TelemetrySpan,
 ): void {
-  Sentry.captureMessage("OpenCode session.error", {
-    level: "error",
-    tags: {
+  telemetry.emitError(
+    "opencode.session.error",
+    {
       "opencode.session.id": sessionID ?? "unknown",
+      "opencode.error.payload": serializeAttribute(payload, maxAttributeLength),
+      "error.handled": true,
       ...customTags,
     },
-    extra: {
-      payload: serializeAttribute(payload, maxAttributeLength),
-    },
-  });
+    payload instanceof Error ? payload : undefined,
+    span,
+  );
 }
 
 function rememberCompletedAssistantMessage(
@@ -732,7 +719,7 @@ function rememberCompletedAssistantMessage(
   return true;
 }
 
-export const SentryObservabilityPlugin: Plugin = async (input) => {
+export const EverrObservabilityPlugin: Plugin = async (input) => {
   const logger = createLogger(input);
   const loaded = await loadPluginConfig(input, logger);
 
@@ -744,19 +731,35 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
   const projectName = getProjectName(config, input);
   const agentName = getAgentName(config, projectName);
   const shouldCacheMessageText =
-    config.includeMessageUsageSpans && (config.recordInputs || config.recordOutputs);
+    config.includeMessageUsageSpans &&
+    (config.recordInputs || config.recordOutputs);
+  const {
+    telemetry,
+    reused: telemetryReused,
+    configChanged: telemetryConfigChanged,
+  } = getOrCreateTelemetry(config);
 
-  initSentry(config, logger);
+  if (telemetryConfigChanged) {
+    logger.warn(
+      "Everr local telemetry is already initialized with a different config. Keeping the original telemetry client.",
+      {
+        requestedEndpoint: config.otlpEndpoint,
+        activeEndpoint: telemetry.endpoint,
+      },
+    );
+  }
 
-  logger.info("Sentry observability plugin enabled", {
+  logger.info("Everr local observability plugin enabled", {
     source: loaded.source,
+    otlpEndpoint: telemetry.endpoint,
     projectName,
     agentName,
-    tracesSampleRate: config.tracesSampleRate,
     recordInputs: config.recordInputs,
     recordOutputs: config.recordOutputs,
+    enableMetrics: config.enableMetrics,
     diagnostics: config.diagnostics,
     flushTimeoutMs: config.flushTimeoutMs,
+    telemetryReused,
   });
 
   return {
@@ -773,6 +776,7 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
           config,
           projectName,
           agentName,
+          telemetry,
         );
 
         sessionSpan.setAttribute("gen_ai.request.model", hookInput.model.id);
@@ -796,7 +800,7 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
     },
 
     "tool.execute.before": async (hookInput, hookOutput) => {
-      let span: SentrySpan | undefined;
+      let span: TelemetrySpan | undefined;
       let key: string | undefined;
 
       try {
@@ -811,13 +815,12 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
           config,
           projectName,
           agentName,
+          telemetry,
         );
 
         const state = getSessionState(hookInput.sessionID);
-        span = Sentry.startInactiveSpan({
+        span = telemetry.startSpan("opencode.tool.execute", {
           parentSpan: parentSessionSpan,
-          op: "gen_ai.execute_tool",
-          name: `execute_tool ${hookInput.tool}`,
           attributes: {
             "gen_ai.operation.name": "execute_tool",
             "gen_ai.agent.name": agentName,
@@ -849,7 +852,7 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
         }
 
         if (span) {
-          setSpanStatus(span, true);
+          setSpanStatus(span, true, "failed to start tool span");
           span.end();
         }
 
@@ -890,27 +893,31 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
           : undefined;
 
         if (config.recordOutputs && serializedToolOutput !== undefined) {
-          span.setAttribute(
-            "gen_ai.tool.output",
-            serializedToolOutput,
-          );
+          span.setAttribute("gen_ai.tool.output", serializedToolOutput);
         }
 
-        setSpanStatus(span, isError);
+        setSpanStatus(
+          span,
+          isError,
+          isError ? "tool output indicated an error" : undefined,
+        );
 
         if (isError) {
-          Sentry.captureMessage(`Tool execution error: ${hookInput.tool}`, {
-            level: "error",
-            tags: {
+          telemetry.emitError(
+            "opencode.tool.execute.failed",
+            {
               "opencode.session.id": hookInput.sessionID,
               "opencode.call.id": hookInput.callID,
               "opencode.tool": hookInput.tool,
+              ...(serializedToolOutput
+                ? { "opencode.tool.output": serializedToolOutput }
+                : {}),
+              "error.handled": true,
               ...config.tags,
             },
-            extra: {
-              output: serializedToolOutput,
-            },
-          });
+            undefined,
+            span,
+          );
         }
 
         span.end();
@@ -918,20 +925,18 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
         untrackToolSpanKey(hookInput.sessionID, key);
 
         if (config.enableMetrics) {
-          Sentry.metrics.count("gen_ai.client.tool.execution", 1, {
-            attributes: {
-              "gen_ai.agent.name": agentName,
-              "gen_ai.tool.name": hookInput.tool,
-              "opencode.project.name": projectName,
-              status: isError ? "error" : "ok",
-              ...config.tags,
-            },
+          telemetry.recordToolExecution({
+            "gen_ai.agent.name": agentName,
+            "gen_ai.tool.name": hookInput.tool,
+            "opencode.project.name": projectName,
+            status: isError ? "error" : "ok",
+            ...config.tags,
           });
         }
       } catch (error) {
         const danglingSpan = toolSpans.get(key);
         if (danglingSpan) {
-          setSpanStatus(danglingSpan, true);
+          setSpanStatus(danglingSpan, true, "failed to finish tool span");
           danglingSpan.end();
           toolSpans.delete(key);
         }
@@ -956,39 +961,53 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
         switch (event.type) {
           case "session.created": {
             const sessionID = event.properties.info.id;
-            ensureSessionSpan(sessionID, config, projectName, agentName);
+            ensureSessionSpan(
+              sessionID,
+              config,
+              projectName,
+              agentName,
+              telemetry,
+            );
             break;
           }
 
           case "session.deleted": {
             const sessionID = event.properties.info.id;
+            const state = sessions.get(sessionID);
+            if (config.includeSessionEvents && state?.sessionSpan) {
+              state.sessionSpan.addEvent("opencode.session.deleted", {
+                "opencode.session.id": sessionID,
+              });
+            }
             const pendingToolSpans = closeSessionToolSpans(sessionID);
             logDiagnosticsLazy(logger, config, "session.deleted", () => ({
               sessionID,
               pendingToolSpans,
             }));
             cleanupSession(sessionID);
-            await flushSentry(config, logger, "session.deleted", sessionID, {
-              force: true,
-            });
+            await flushTelemetry(
+              telemetry,
+              config,
+              logger,
+              "session.deleted",
+              sessionID,
+              {
+                force: true,
+              },
+            );
             break;
           }
 
           case "session.idle": {
             const sessionID = event.properties.sessionID;
+            const state = sessions.get(sessionID);
 
-            if (config.includeSessionEvents) {
-              Sentry.addBreadcrumb({
-                category: "opencode.session",
-                level: "info",
-                message: "session.idle",
-                data: {
-                  sessionID,
-                },
+            if (config.includeSessionEvents && state?.sessionSpan) {
+              state.sessionSpan.addEvent("opencode.session.idle", {
+                "opencode.session.id": sessionID,
               });
             }
 
-            const state = sessions.get(sessionID);
             const pendingToolSpans = closeSessionToolSpans(sessionID);
 
             if (!state?.sessionSpan) {
@@ -1010,22 +1029,36 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
               state.sessionSpan = undefined;
             }
 
-            await flushSentry(config, logger, "session.idle", sessionID);
+            await flushTelemetry(
+              telemetry,
+              config,
+              logger,
+              "session.idle",
+              sessionID,
+            );
             break;
           }
 
           case "session.error": {
+            const sessionID = event.properties.sessionID ?? "unknown";
+            const state = sessions.get(sessionID);
+            if (state?.sessionSpan) {
+              setSpanStatus(state.sessionSpan, true, "session.error");
+            }
             captureSessionError(
-              event.properties.sessionID,
+              telemetry,
+              sessionID,
               event.properties.error,
               config.maxAttributeLength,
               config.tags,
+              state?.sessionSpan,
             );
-            await flushSentry(
+            await flushTelemetry(
+              telemetry,
               config,
               logger,
               "session.error",
-              event.properties.sessionID ?? "unknown",
+              sessionID,
               {
                 force: true,
               },
@@ -1070,12 +1103,12 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
               config,
               projectName,
               agentName,
+              telemetry,
             );
 
-            const usageSpan = Sentry.startInactiveSpan({
+            const usageSpan = telemetry.startSpan("opencode.model.request", {
               parentSpan: parentSessionSpan,
-              op: "gen_ai.request",
-              name: `request ${info.modelID}`,
+              startTime: info.time.created,
               attributes: {
                 "gen_ai.operation.name": "request",
                 "gen_ai.request.model": info.modelID,
@@ -1145,7 +1178,7 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
             }
 
             attachTokenUsage(usageSpan, info.tokens);
-            usageSpan.end();
+            usageSpan.end(info.time.completed);
 
             if (config.enableMetrics) {
               const metricAttrs = {
@@ -1157,67 +1190,47 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
               };
 
               if (info.tokens.input > 0) {
-                Sentry.metrics.distribution(
-                  "gen_ai.client.token.usage",
+                telemetry.recordTokenUsage(
                   info.tokens.input,
                   {
-                    attributes: {
-                      ...metricAttrs,
-                      "gen_ai.token.type": "input",
-                    },
-                    unit: "token",
+                    ...metricAttrs,
+                    "gen_ai.token.type": "input",
                   },
                 );
               }
               if (info.tokens.output > 0) {
-                Sentry.metrics.distribution(
-                  "gen_ai.client.token.usage",
+                telemetry.recordTokenUsage(
                   info.tokens.output,
                   {
-                    attributes: {
-                      ...metricAttrs,
-                      "gen_ai.token.type": "output",
-                    },
-                    unit: "token",
+                    ...metricAttrs,
+                    "gen_ai.token.type": "output",
                   },
                 );
               }
               if (info.tokens.reasoning > 0) {
-                Sentry.metrics.distribution(
-                  "gen_ai.client.token.usage",
+                telemetry.recordTokenUsage(
                   info.tokens.reasoning,
                   {
-                    attributes: {
-                      ...metricAttrs,
-                      "gen_ai.token.type": "reasoning",
-                    },
-                    unit: "token",
+                    ...metricAttrs,
+                    "gen_ai.token.type": "reasoning",
                   },
                 );
               }
               if (info.tokens.cache?.read > 0) {
-                Sentry.metrics.distribution(
-                  "gen_ai.client.token.usage",
+                telemetry.recordTokenUsage(
                   info.tokens.cache.read,
                   {
-                    attributes: {
-                      ...metricAttrs,
-                      "gen_ai.token.type": "cached_input",
-                    },
-                    unit: "token",
+                    ...metricAttrs,
+                    "gen_ai.token.type": "cached_input",
                   },
                 );
               }
 
-              const durationMs = info.time.completed! - info.time.created;
+              const durationMs = info.time.completed - info.time.created;
               if (durationMs > 0) {
-                Sentry.metrics.distribution(
-                  "gen_ai.client.response.duration",
+                telemetry.recordResponseDuration(
                   durationMs,
-                  {
-                    attributes: metricAttrs,
-                    unit: "millisecond",
-                  },
+                  metricAttrs,
                 );
               }
             }
@@ -1287,4 +1300,4 @@ export const SentryObservabilityPlugin: Plugin = async (input) => {
   };
 };
 
-export default SentryObservabilityPlugin;
+export default EverrObservabilityPlugin;

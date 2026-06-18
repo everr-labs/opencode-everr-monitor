@@ -1,60 +1,62 @@
-# opencode-sentry-monitor
+# opencode-everr-monitor
 
-Sentry AI Monitoring plugin for OpenCode.
+Everr local observability plugin for OpenCode.
 
-This plugin captures OpenCode session lifecycle, tool execution spans, and assistant token usage into Sentry using AI Monitoring span conventions.
+This plugin captures OpenCode session lifecycle spans, tool execution spans, assistant token usage, and structured error logs into the Everr local collector using OpenTelemetry OTLP/HTTP.
 
-## Sentry Project Setup
+## Everr Local Setup
 
-Before using this plugin, create (or reuse) a Sentry project configured for Node SDK ingestion.
+Before using this plugin, start Everr local and copy the `otlp:` URL from:
 
-- **Project type**: `JavaScript` -> `Node.js`
-- **Why this type**: OpenCode plugins run in a Node runtime, and this plugin uses `@sentry/node`
-- **Required**: tracing enabled (`tracesSampleRate` > `0`) so AI Monitoring spans are stored
-- **DSN source**: Project Settings -> Client Keys (DSN)
+```bash
+everr local status
+```
 
-You can use an existing Node project if you already have one.
+Use the exact URL returned by that command. The plugin does not guess a default collector port.
 
 ## Features
 
-- Session-level `gen_ai.invoke_agent` spans
-- Tool-level `gen_ai.execute_tool` spans (inputs/outputs optional)
-- Assistant token usage spans via `message.updated` events
-- Model request/response attributes on `gen_ai.request` and `gen_ai.invoke_agent` spans (`gen_ai.request.messages`, `gen_ai.response.text`)
-- Custom tags on all spans and error reports
-- Unsampled metrics for token usage, response timing, and tool executions
-- Sidecar config file support (no hardcoded DSN required)
+- Session-level `opencode.session` spans
+- Tool-level `opencode.tool.execute` spans
+- Assistant message `opencode.model.request` spans
+- GenAI semantic attributes for agent, model, token usage, tool name, and conversation id
+- Structured error logs for session errors and failed tools
+- Optional metrics for token usage, response timing, and tool executions
+- Sidecar config file support
 - JSON and JSONC config support
-- Redaction and truncation for large/sensitive payload attributes
+- Redaction and truncation for large or sensitive payload attributes
+- Local-only OTLP export; no hosted ingest path or ingest key support
 
 ## Install
 
-1. Add plugin package to OpenCode config:
+1. Add the plugin package to OpenCode config:
 
 ```json
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": ["opencode-sentry-monitor"]
+  "plugin": ["opencode-everr-monitor"]
 }
 ```
 
-2. Create a plugin config file with your DSN:
+2. Create a plugin config file with the Everr local OTLP endpoint:
 
 ```json
 {
-  "dsn": "https://<public-key>@o<org>.ingest.sentry.io/<project-id>",
-  "tracesSampleRate": 1,
-  "recordInputs": true,
-  "recordOutputs": true
+  "otlpEndpoint": "<otlp-url-from-everr-local-status>",
+  "recordInputs": false,
+  "recordOutputs": false,
+  "enableMetrics": true
 }
 ```
 
 3. Save that file as one of:
 
-- `.opencode/sentry-monitor.json`
-- `.opencode/sentry-monitor.jsonc`
-- `~/.config/opencode/sentry-monitor.json`
-- `~/.config/opencode/sentry-monitor.jsonc`
+- `.opencode/everr-monitor.json`
+- `.opencode/everr-monitor.jsonc`
+- `.opencode/opencode-everr-monitor.json`
+- `.opencode/opencode-everr-monitor.jsonc`
+- `~/.config/opencode/everr-monitor.json`
+- `~/.config/opencode/everr-monitor.jsonc`
 
 Restart OpenCode after installation.
 
@@ -62,7 +64,7 @@ Restart OpenCode after installation.
 
 The plugin looks for config in this order:
 
-1. `OPENCODE_SENTRY_CONFIG` (explicit file path)
+1. `OPENCODE_EVERR_CONFIG` (explicit file path)
 2. Project `.opencode/`
 3. `OPENCODE_CONFIG_DIR`
 4. Directory of `OPENCODE_CONFIG`
@@ -73,67 +75,74 @@ The plugin looks for config in this order:
 
 If no config file exists, environment overrides are still supported:
 
-- `OPENCODE_SENTRY_DSN` (or `SENTRY_DSN`)
-- `OPENCODE_SENTRY_TRACES_SAMPLE_RATE`
-- `OPENCODE_SENTRY_RECORD_INPUTS`
-- `OPENCODE_SENTRY_RECORD_OUTPUTS`
-- `OPENCODE_SENTRY_MAX_ATTRIBUTE_LENGTH`
-- `OPENCODE_SENTRY_DIAGNOSTICS`
-- `OPENCODE_SENTRY_FLUSH_TIMEOUT_MS`
-- `OPENCODE_SENTRY_DEBUG`
-- `OPENCODE_SENTRY_ENABLE_METRICS`
-- `OPENCODE_SENTRY_TAGS` (format: `key:value,key:value`)
-- `SENTRY_ENVIRONMENT`
-- `SENTRY_RELEASE`
+- `OPENCODE_EVERR_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`)
+- `OPENCODE_EVERR_RECORD_INPUTS`
+- `OPENCODE_EVERR_RECORD_OUTPUTS`
+- `OPENCODE_EVERR_MAX_ATTRIBUTE_LENGTH`
+- `OPENCODE_EVERR_DIAGNOSTICS`
+- `OPENCODE_EVERR_FLUSH_TIMEOUT_MS`
+- `OPENCODE_EVERR_ENABLE_METRICS`
+- `OPENCODE_EVERR_INCLUDE_SESSION_EVENTS`
+- `OPENCODE_EVERR_INCLUDE_MESSAGE_USAGE_SPANS`
+- `OPENCODE_EVERR_TAGS` (format: `key:value,key:value`)
+- `OPENCODE_EVERR_ENVIRONMENT`
+- `OPENCODE_EVERR_SERVICE_VERSION`
 
 ## Config Reference
 
 ```ts
 type PluginConfig = {
-  dsn: string;
-  tracesSampleRate?: number; // 0..1, default 1
-  environment?: string;
-  release?: string;
-  debug?: boolean;
+  otlpEndpoint: string;
+  environment?: string; // default "development"
+  serviceVersion?: string;
   diagnostics?: boolean; // default false
   flushTimeoutMs?: number; // default 5000, 1000..60000
   agentName?: string;
   projectName?: string;
-  recordInputs?: boolean; // default true (tool input + model request messages)
-  recordOutputs?: boolean; // default true (tool output + model response text)
+  recordInputs?: boolean; // default false
+  recordOutputs?: boolean; // default false
   maxAttributeLength?: number; // default 12000
   includeMessageUsageSpans?: boolean; // default true
   includeSessionEvents?: boolean; // default true
   enableMetrics?: boolean; // default false
-  tags?: Record<string, string>; // custom tags on all spans/metrics
+  tags?: Record<string, string>; // custom attributes on spans/logs/metrics
 };
 ```
 
-## Metrics
+## Signals
 
-When `enableMetrics: true`, the plugin emits Sentry metrics (unsampled, 100% accurate) for usage attribution:
+### Traces
+
+| Span | Emitted |
+|------|---------|
+| `opencode.session` | Session lifecycle |
+| `opencode.tool.execute` | Tool execution |
+| `opencode.model.request` | Completed assistant message usage |
+
+### Logs
+
+| Body | Emitted |
+|------|---------|
+| `opencode.session.error` | `session.error` events |
+| `opencode.tool.execute.failed` | Tool output that indicates an error |
+
+### Metrics
+
+When `enableMetrics: true`, the plugin emits:
 
 | Metric | Type | Unit | Emitted |
 |--------|------|------|---------|
-| `gen_ai.client.token.usage` | distribution | token | Per assistant message, tagged by token type (input/output/reasoning/cached_input) |
-| `gen_ai.client.response.duration` | distribution | millisecond | Per assistant message response time |
-| `gen_ai.client.tool.execution` | counter | — | Per tool execution, tagged with status (ok/error) |
+| `gen_ai.client.token.usage` | histogram | `{token}` | Per assistant message, tagged by token type |
+| `gen_ai.client.response.duration` | histogram | `ms` | Per assistant message response time |
+| `gen_ai.client.tool.execution` | counter | `1` | Per tool execution, tagged with status |
 
-All metrics include `gen_ai.agent.name`, `opencode.project.name`, `gen_ai.request.model`, `opencode.model.provider`, plus any custom `tags`.
+Metric attributes are bounded to avoid high-cardinality series: agent name, project name, model, provider, tool name, token type, status, and custom `tags`.
 
-Example config for team attribution:
+## Privacy
 
-```json
-{
-  "dsn": "https://...",
-  "enableMetrics": true,
-  "agentName": "my-agent",
-  "tags": {
-    "team": "platform",
-    "developer": "sergiy"
-  }
-}
-```
+Prompt, response, tool input, and tool output recording are disabled by default. When `recordInputs` or `recordOutputs` are enabled, payloads are redacted and truncated before being attached to span attributes or logs.
+
+The redactor removes common credential fields such as API keys, tokens, secrets, passwords, authorization headers, cookies, and session material.
 
 ## Local Development
 
@@ -143,17 +152,39 @@ npm run typecheck
 npm run build
 ```
 
-## Publish
+## Local Validation
+
+After exercising an OpenCode session, verify fresh telemetry:
 
 ```bash
-npm publish
+everr local query "
+SELECT Timestamp, ServiceName, SpanName, StatusCode, TraceId
+FROM traces
+WHERE Timestamp > now() - INTERVAL 10 MINUTE
+  AND ServiceName = 'opencode-everr-monitor'
+ORDER BY Timestamp DESC
+LIMIT 20
+"
+```
+
+For error logs:
+
+```bash
+everr local query "
+SELECT Timestamp, ServiceName, SeverityText, Body, LogAttributes, TraceId
+FROM logs
+WHERE Timestamp > now() - INTERVAL 10 MINUTE
+  AND ServiceName = 'opencode-everr-monitor'
+ORDER BY Timestamp DESC
+LIMIT 20
+"
 ```
 
 ## Notes
 
-- DSN is not a secret, but this plugin does not require hardcoding it.
-- If `recordInputs`/`recordOutputs` are enabled, payloads are redacted and truncated before being attached as span attributes.
-- AI spans are flushed on `session.idle` and `session.deleted`.
+- The plugin is local-only and does not support hosted Everr ingest.
+- The stable OpenTelemetry `service.name` is `opencode-everr-monitor`.
+- Telemetry flushes on `session.idle`, `session.deleted`, and `session.error`.
 
 ## License
 
